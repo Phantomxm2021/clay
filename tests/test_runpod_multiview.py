@@ -124,6 +124,22 @@ def test_rejects_incomplete_conflicting_and_oversize_views(monkeypatch, photo):
     assert "together" in rp_handler.handler({"input": {"views_b64": views}})["error"]
 
 
+def test_texture_size_is_forwarded_only_for_trellis2_image_jobs(monkeypatch, photo):
+    monkeypatch.setenv("CLAY_IMAGE_BACKEND", "sprint3d")
+    monkeypatch.delenv("CLAY_OUTPUT_BUCKET", raising=False)
+    received = []
+
+    def generate(backend, mode, **kwargs):
+        received.append(kwargs["texture_size"])
+        return b"glTF mesh", 1000, {}, None
+
+    monkeypatch.setattr(rp_process, "generate", generate)
+    assert rp_handler.handler({"input": {"image_b64": photo, "texture_size": 2048}})["triangles"]
+    assert "error" in rp_handler.handler({"input": {"prompt": "a box", "texture_size": 2048}})
+    assert "error" in rp_handler.handler({"input": {"image_b64": photo, "texture_size": 4096}})
+    assert received == [2048]
+
+
 def test_single_image_and_text_keep_their_existing_dispatch(monkeypatch, photo):
     monkeypatch.setenv("CLAY_IMAGE_BACKEND", "sprint3d")
     monkeypatch.delenv("CLAY_OUTPUT_BUCKET", raising=False)

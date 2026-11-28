@@ -114,7 +114,8 @@ def preload_trellis2():
     return _exchange("trellis2", {"preload": True}, timeout)
 
 
-def generate(backend, mode, *, image, prompt, target, seed, pbr_bake=False, views=None):
+def generate(backend, mode, *, image, prompt, target, seed, pbr_bake=False, views=None,
+             texture_size=None):
     # The GLB stays on disk until the parent reads it. The pipe carries only
     # request parameters and completion metadata, separate from model logs.
     with tempfile.TemporaryDirectory(prefix="clay-inference-") as directory:
@@ -123,6 +124,8 @@ def generate(backend, mode, *, image, prompt, target, seed, pbr_bake=False, view
                        pbr_bake=pbr_bake)
         if views is not None:
             request["views"] = views
+        if texture_size is not None:
+            request["texture_size"] = texture_size
         timeout = int(os.environ.get("CLAY_INFERENCE_TIMEOUT_S", "720"))
         response = _exchange(backend, request, timeout)
         try:

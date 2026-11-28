@@ -121,6 +121,7 @@ def handler(job):
     seed = inputs.get("seed", 42)
     output_format = inputs.get("output_format", "auto")
     pbr_bake = inputs.get("pbr_bake", False)
+    texture_size = inputs.get("texture_size")
     bucket = os.environ.get("CLAY_OUTPUT_BUCKET")
     upload = output_format == "url" or (output_format == "auto" and bool(bucket))
     endpoint_url = os.environ.get("CLAY_OUTPUT_ENDPOINT_URL")
@@ -143,6 +144,11 @@ def handler(job):
             raise ValueError("pbr_bake must be a boolean")
         if pbr_bake and (prompt is not None or not upload or not sprint3d):
             raise ValueError("PBR baking needs TRELLIS.2 image generation with R2 storage")
+        if texture_size is not None and (
+            type(texture_size) is not int or texture_size not in (1024, 2048)
+            or prompt is not None or not sprint3d
+        ):
+            raise ValueError("Texture size 1024 or 2048 is available for TRELLIS.2 image generation")
         if type(target) is not int or not 1000 <= target <= 200000:
             raise ValueError("target_tris must be an integer from 1000 to 200000")
         if type(seed) is not int or not 0 <= seed < 2**32:
@@ -170,7 +176,7 @@ def handler(job):
         backend = "trellis2" if mode == "image" else "legacy"
         mesh, triangles, metrics, source = generate(
             backend, mode, image=image, prompt=prompt, target=target, seed=seed, pbr_bake=pbr_bake,
-            views=views,
+            views=views, **({"texture_size": texture_size} if texture_size is not None else {}),
         )
         if pbr_bake and not source:
             raise RuntimeError("Clay did not produce a PBR bake source")

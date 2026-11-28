@@ -417,7 +417,9 @@ def _trellis2_image(request, output):
         image.write_bytes(base64.b64decode(request["image"]))
         references = []
     method.target_tris = request["target"]
-    method.texture_size = int(os.environ.get("CLAY_TRELLIS2_TEXSIZE", "1024"))
+    method.texture_size = request.get("texture_size") or int(
+        os.environ.get("CLAY_TRELLIS2_TEXSIZE", "1024")
+    )
     method.keep_pbr_source = request.get("pbr_bake", False)
 
     torch.cuda.synchronize()
