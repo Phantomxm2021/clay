@@ -4,10 +4,14 @@ import base64
 import binascii
 import gc
 import io
+import json
 import logging
 import os
+import tempfile
 import time
 import uuid
+from contextlib import nullcontext
+from pathlib import Path
 
 from PIL import Image, UnidentifiedImageError
 
@@ -76,7 +80,7 @@ def _storage_client(endpoint_url):
     )
 
 
-def _upload_glb(mesh, bucket, endpoint_url, job_id, source=None):
+def _upload_glb(mesh, bucket, endpoint_url, job_id, source=None, archive_dir=None):
     client = _storage_client(endpoint_url)
     asset_uuid = uuid.uuid5(uuid.NAMESPACE_URL, f"clay-runpod:{job_id}") if job_id else uuid.uuid4()
     object_key = f"clay/{asset_uuid.hex}.glb"
@@ -85,10 +89,18 @@ def _upload_glb(mesh, bucket, endpoint_url, job_id, source=None):
         return client.generate_presigned_url(operation, Params={"Bucket": bucket, "Key": key, **headers},
                                              ExpiresIn=DOWNLOAD_URL_TTL)
 
-    def put(key, body):
-        client.put_object(Bucket=bucket, Key=key, Body=body, ContentType=GLB_CONTENT_TYPE)
+    def put(key, body, content_type=GLB_CONTENT_TYPE):
+        client.put_object(Bucket=bucket, Key=key, Body=body, ContentType=content_type)
 
-    result = {"asset_id": asset_uuid.hex, "object_key": object_key}
+    result = {"asset_id": asset_uuid.hex}
+    if mesh is not None:
+        result["object_key"] = object_key
+    report = None
+    if archive_dir is not None:
+        report = (Path(archive_dir) / "quality-v1.json").read_bytes()
+        quality = json.loads(report)
+        if source is None or (quality["status"] == "passed") != (mesh is not None):
+            raise RuntimeError("Game Ready export and quality report disagree")
     if source is None:
         put(object_key, mesh)
         result["glb_url"] = signed("get_object", object_key)
@@ -98,12 +110,24 @@ def _upload_glb(mesh, bucket, endpoint_url, job_id, source=None):
     staging = f"clay/bake-inputs/{asset_uuid.hex}"
     high_key, low_key = (f"{staging}/{name}.glb" for name in ("high", "low"))
     put(high_key, source)
-    put(low_key, mesh)
-    result["pbr_bake"] = {
-        "high_url": signed("get_object", high_key), "low_url": signed("get_object", low_key),
-        "put_url": signed("put_object", object_key, ContentType=GLB_CONTENT_TYPE),
-        "glb_url": signed("get_object", object_key),
-    }
+    if mesh is not None:
+        put(low_key, mesh)
+        result["pbr_bake"] = {
+            "high_url": signed("get_object", high_key), "low_url": signed("get_object", low_key),
+            "put_url": signed("put_object", object_key, ContentType=GLB_CONTENT_TYPE),
+            "glb_url": signed("get_object", object_key),
+        }
+    if archive_dir is not None:
+        material_key = f"{staging}/material-v1.npz"
+        report_key = f"{staging}/quality-v1.json"
+        with (Path(archive_dir) / "material-v1.npz").open("rb") as file:
+            put(material_key, file, "application/octet-stream")
+        put(report_key, report, "application/json")
+        result["game_ready"] = {**quality, "source_keys": {
+            "high_mesh": high_key, "material_field": material_key, "quality_report": report_key,
+        }}
+        if mesh is None:
+            result["error"] = "Game Ready geometry or UV checks require review before baking."
     return result
 
 
@@ -121,6 +145,7 @@ def handler(job):
     seed = inputs.get("seed", 42)
     output_format = inputs.get("output_format", "auto")
     pbr_bake = inputs.get("pbr_bake", False)
+    game_ready = inputs.get("game_ready")
     texture_size = inputs.get("texture_size")
     bucket = os.environ.get("CLAY_OUTPUT_BUCKET")
     upload = output_format == "url" or (output_format == "auto" and bool(bucket))
@@ -144,6 +169,8 @@ def handler(job):
             raise ValueError("pbr_bake must be a boolean")
         if pbr_bake and (prompt is not None or not upload or not sprint3d):
             raise ValueError("PBR baking needs TRELLIS.2 image generation with R2 storage")
+        if game_ready is not None and (not pbr_bake or game_ready not in ("auto", "closed", "open")):
+            raise ValueError("Game Ready needs PBR baking and topology auto, closed, or open")
         if texture_size is not None and (
             type(texture_size) is not int or texture_size not in (1024, 2048)
             or prompt is not None or not sprint3d
@@ -169,50 +196,53 @@ def handler(job):
     if mode == "text" and os.environ.get("CLAY_TRELLIS2_IMAGE_ONLY") == "1":
         return {"error": "This Clay endpoint accepts image requests"}
 
-    source = None
-    if sprint3d:
-        from rp_process import generate
+    workspace = tempfile.TemporaryDirectory(prefix="clay-source-") if game_ready else nullcontext()
+    with workspace as archive_dir:
+        source = None
+        archive_options = {"game_ready": game_ready, "archive_dir": archive_dir} if game_ready else {}
+        if sprint3d:
+            from rp_process import generate
 
-        backend = "trellis2" if mode == "image" else "legacy"
-        mesh, triangles, metrics, source = generate(
-            backend, mode, image=image, prompt=prompt, target=target, seed=seed, pbr_bake=pbr_bake,
-            views=views, **({"texture_size": texture_size} if texture_size is not None else {}),
-        )
-        if pbr_bake and not source:
-            raise RuntimeError("Clay did not produce a PBR bake source")
-    else:
-        mesh, triangles = _generate_legacy(mode, image, prompt, target, seed)
-        metrics = {}
+            backend = "trellis2" if mode == "image" else "legacy"
+            options = {"texture_size": texture_size} if texture_size is not None else {}
+            mesh, triangles, metrics, source = generate(
+                backend, mode, image=image, prompt=prompt, target=target, seed=seed,
+                pbr_bake=pbr_bake, views=views, **options, **archive_options,
+            )
+            if pbr_bake and not source:
+                raise RuntimeError("Clay did not produce a PBR bake source")
+        else:
+            mesh, triangles = _generate_legacy(mode, image, prompt, target, seed)
+            metrics = {}
 
-    if not mesh.startswith(b"glTF") or triangles <= 0:
-        raise RuntimeError("Clay returned an invalid or empty GLB")
-    result = {
-        "format": "glb",
-        "triangles": triangles,
-        "textures": [],
-        "size_bytes": len(mesh),
-    }
-    if metrics:
-        result["metrics"] = metrics
-    if upload:
-        from botocore.exceptions import BotoCoreError, ClientError
+        if mesh is None and game_ready:
+            result = {}
+        elif not mesh.startswith(b"glTF") or triangles <= 0:
+            raise RuntimeError("Clay returned an invalid or empty GLB")
+        else:
+            result = {"format": "glb", "triangles": triangles, "textures": [], "size_bytes": len(mesh)}
+        if metrics:
+            result["metrics"] = metrics
+        if upload:
+            from botocore.exceptions import BotoCoreError, ClientError
 
-        try:
-            started = time.perf_counter()
-            result.update(_upload_glb(mesh, bucket, endpoint_url, job.get("id"), source=source))
-            if metrics:
-                metrics["r2_upload_s"] = round(time.perf_counter() - started, 3)
-        except ClientError as exc:
-            LOGGER.error("GLB upload failed with S3 error %s", exc.response.get("Error", {}).get("Code"))
-            return {"error": "GLB upload to object storage failed. See worker logs."}
-        except BotoCoreError as exc:
-            LOGGER.error("GLB upload failed with %s", type(exc).__name__)
-            return {"error": "GLB upload to object storage failed. See worker logs."}
+            try:
+                started = time.perf_counter()
+                options = {"archive_dir": archive_dir} if archive_dir else {}
+                result.update(_upload_glb(mesh, bucket, endpoint_url, job.get("id"), source=source, **options))
+                if metrics:
+                    metrics["r2_upload_s"] = round(time.perf_counter() - started, 3)
+            except ClientError as exc:
+                LOGGER.error("GLB upload failed with S3 error %s", exc.response.get("Error", {}).get("Code"))
+                return {"error": "GLB upload to object storage failed. See worker logs."}
+            except BotoCoreError as exc:
+                LOGGER.error("GLB upload failed with %s", type(exc).__name__)
+                return {"error": "GLB upload to object storage failed. See worker logs."}
+            return result
+        if len(mesh) > MAX_INLINE_BYTES:
+            return {"error": "GLB exceeds the 7 MiB inline limit. Use URL output."}
+        result["mesh_b64"] = base64.b64encode(mesh).decode("ascii")
         return result
-    if len(mesh) > MAX_INLINE_BYTES:
-        return {"error": "GLB exceeds the 7 MiB inline limit. Use URL output."}
-    result["mesh_b64"] = base64.b64encode(mesh).decode("ascii")
-    return result
 
 
 def _generate_legacy(mode, image, prompt, target, seed):

@@ -19,9 +19,11 @@ RUN uv python install 3.10 && uv venv --python 3.10 --seed /opt/trellis2-venv \
     && python -m pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cu128 \
         'torch==2.7.0+cu128' 'torchvision==0.22.0+cu128'
 
+COPY patches/sprint3d-mesh-audit.patch /tmp/sprint3d-mesh-audit.patch
 RUN git init -q /opt/sprint3d \
     && git -C /opt/sprint3d fetch --depth 1 https://github.com/AlayaLab/sprint3d.git "$SPRINT3D_REF" \
     && git -C /opt/sprint3d checkout --detach FETCH_HEAD \
+    && git -C /opt/sprint3d apply /tmp/sprint3d-mesh-audit.patch \
     && git init -q /opt/TRELLIS.2 \
     && git -C /opt/TRELLIS.2 fetch --depth 1 https://github.com/microsoft/TRELLIS.2.git "$TRELLIS2_REF" \
     && git -C /opt/TRELLIS.2 checkout --detach FETCH_HEAD \
@@ -64,6 +66,7 @@ COPY --from=sprint3d-build /opt/TRELLIS.2/LICENSE /opt/TRELLIS.2/LICENSE
 COPY --from=sprint3d-build /opt/sprint3d/experiments/ /opt/sprint3d/experiments/
 
 WORKDIR /app
+COPY src /app/src
 COPY rp_handler.py rp_process.py rp_inference.py /app/
 RUN python -c 'import torch, flash_attn, rp_handler; assert torch.version.cuda == "12.8"; assert "error" in rp_handler.handler({"input": {}})' \
     && TRITON_DRIVER=/opt/trellis2-venv/lib/python3.10/site-packages/triton/backends/nvidia \

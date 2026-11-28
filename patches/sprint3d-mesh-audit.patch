@@ -1,0 +1,118 @@
+--- a/src/sprint3d/mesh/bake.py
++++ b/src/sprint3d/mesh/bake.py
+@@ -105,7 +105,8 @@
+ # ---------------------------------------------------------------------------
+ def geometry_gpu_phase(vertices: torch.Tensor, faces: torch.Tensor, grid_size: int, decimation_target: int,
+                        texture_size: int, *, mesh_module, bvh_cls, remesh_divisor: int, fast_simplify: bool,
+-                       gpu_charts: bool, timings: Dict[str, Any]) -> Dict[str, Any]:
++                       gpu_charts: bool, timings: Dict[str, Any],
++                       inspect_mesh=None, repair_delivery=None, preserve_open=False) -> Dict[str, Any]:
+     from .remesh import remesh
+     from .simplify import simplify
+
+@@ -118,9 +119,12 @@
+     faces = faces.cuda()
+     mesh = mesh_module.CuMesh()
+     mesh.init(vertices, faces)
+-    mesh.fill_holes(max_hole_perimeter=FILL_HOLES_MAX_PERIMETER)
++    if not preserve_open:
++        mesh.fill_holes(max_hole_perimeter=FILL_HOLES_MAX_PERIMETER)
+     vertices, faces = mesh.read()
+     timings["fill_holes_s"] = round(time.perf_counter() - started, 3)
++    if inspect_mesh is not None:
++        inspect_mesh("source", vertices, faces)
+
+     torch.cuda.synchronize()
+     started = time.perf_counter()
+@@ -133,14 +137,23 @@
+     scale_extent = (aabb[1] - aabb[0]).max().item()
+     resolution = grid.max().item()
+     remesh_stats: Dict[str, Any] = {}
+-    mesh.init(*remesh(mesh_module.remeshing, vertices, faces, center, scale_extent, resolution, REMESH_BAND,
+-                      REMESH_PROJECT, bvh, divisor=remesh_divisor, stats=remesh_stats))
++    if preserve_open:
++        remesh_stats["preserved_open_boundary"] = True
++    else:
++        mesh.init(*remesh(mesh_module.remeshing, vertices, faces, center, scale_extent, resolution, REMESH_BAND,
++                          REMESH_PROJECT, bvh, divisor=remesh_divisor, stats=remesh_stats))
++    if inspect_mesh is not None:
++        inspect_mesh("rebuilt", *mesh.read())
+     simplify(mesh, decimation_target, fast=fast_simplify)
+     timings["simplify_remesh_s"] = round(time.perf_counter() - started, 3)
+     timings["remesh"] = remesh_stats
+
+     t0 = time.perf_counter()
+     mesh.remove_degenerate_faces()
++    if inspect_mesh is not None:
++        inspect_mesh("decimated", *mesh.read())
++    if repair_delivery is not None:
++        repair_delivery(mesh, voxel_size)
+     if gpu_charts:
+         # Single-chart layout: the GPU atlas re-segments the mesh itself and only needs its topology.
+         chart_v, chart_f = mesh.read()
+@@ -262,7 +275,7 @@
+
+
+ def bake_and_finalize(geom: Dict[str, Any], attr_volume: torch.Tensor, coords: torch.Tensor, attr_layout,
+-                      on_texture: Optional[Callable[[Any], None]] = None):
++                      on_texture: Optional[Callable[[Any], None]] = None, project_material=None):
+     """Returns ``(trimesh.Trimesh, timings)``. ``on_texture(image)`` is called for each of the two
+     PBR texture images right after it is created (used to start PNG encoding early)."""
+     import nvdiffrast.torch as dr
+@@ -291,19 +304,22 @@
+     mask = rast[0, ..., 3] > 0
+
+     pos = dr.interpolate(out_vertices.unsqueeze(0), rast, out_faces)[0][0]
+-    valid_pos = pos[mask]
+-    _, face_id, uvw = bvh.unsigned_distance(valid_pos, return_uvw=True)
+-    orig_tri_verts = vertices[faces[face_id.long()]]
+-    valid_pos = (orig_tri_verts * uvw.unsqueeze(-1)).sum(dim=1)
+-
+-    attrs = torch.zeros(texture_size, texture_size, attr_volume.shape[1], device="cuda")
+-    attrs[mask] = grid_sample_3d(
+-        attr_volume,
+-        torch.cat([torch.zeros_like(coords[:, :1]), coords], dim=-1),
+-        shape=torch.Size([1, attr_volume.shape[1], *grid_size.tolist()]),
+-        grid=((valid_pos - aabb[0]) / voxel_size).reshape(1, -1, 3),
+-        mode="trilinear",
+-    )
++    if project_material is None:
++        valid_pos = pos[mask]
++        _, face_id, uvw = bvh.unsigned_distance(valid_pos, return_uvw=True)
++        orig_tri_verts = vertices[faces[face_id.long()]]
++        valid_pos = (orig_tri_verts * uvw.unsqueeze(-1)).sum(dim=1)
++
++        attrs = torch.zeros(texture_size, texture_size, attr_volume.shape[1], device="cuda")
++        attrs[mask] = grid_sample_3d(
++            attr_volume,
++            torch.cat([torch.zeros_like(coords[:, :1]), coords], dim=-1),
++            shape=torch.Size([1, attr_volume.shape[1], *grid_size.tolist()]),
++            grid=((valid_pos - aabb[0]) / voxel_size).reshape(1, -1, 3),
++            mode="trilinear",
++        )
++    else:
++        attrs = project_material(geom, rast, mask, pos, attr_volume, coords, grid_sample_3d)
+     torch.cuda.synchronize()
+     timings["bake_s"] = round(time.perf_counter() - started, 3)
+
+--- a/experiments/trellis2_mesh_path/mesh_path.py
++++ b/experiments/trellis2_mesh_path/mesh_path.py
+@@ -201,7 +201,7 @@
+                                        gpu_charts=True, timings=mesh_timings)
+
+     def _bake_and_write(self, stages: Stages, gpu_ctx, uv, attr_volume, coords, attr_layout, out_dir: Path,
+-                        stats: Dict[str, Any]) -> None:
++                        stats: Dict[str, Any], *, project_material=None) -> None:
+         from sprint3d.export.glb import export_glb
+         from sprint3d.mesh import bake
+
+@@ -209,7 +209,8 @@
+         with stages.stage("finish_bake"):
+             geom = bake.geometry_finish(gpu_ctx, uv, mesh_timings)
+             output, bake_timings = bake.bake_and_finalize(geom, attr_volume=attr_volume, coords=coords,
+-                                                          attr_layout=attr_layout)
++                                                          attr_layout=attr_layout,
++                                                          project_material=project_material)
+         with stages.stage("write"):
+             export_stats: Dict[str, Any] = {}
+             export_glb(output, out_dir / "model.glb", lean="lean_glb_writer" in self.levers, rotation=None,

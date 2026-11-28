@@ -220,6 +220,21 @@ def _write_bake_source(path, vertices, faces):
         file.write(memoryview(faces).cast("B"))
 
 
+def _archive_material(path, gpu_ctx, attr_volume, coords, attr_layout):
+    import torch
+
+    from clay.material_source import MaterialSource
+
+    attrs = attr_volume.detach().cpu()
+    if attrs.dtype == torch.bfloat16:
+        attrs = attrs.float()  # Every bfloat16 value is exactly representable in float32.
+    MaterialSource(
+        coords.detach().cpu().numpy(), attrs.numpy(),
+        gpu_ctx["aabb"].cpu().numpy(), gpu_ctx["voxel_size"].cpu().numpy(),
+        tuple(gpu_ctx["grid_size"].tolist()), attr_layout,
+    ).save(path)
+
+
 def _prepare_weights(work_dir):
     cached = _snapshot(RUNPOD_CACHED_MODELS, TRELLIS2_REPO, TRELLIS2_REVISION)
     configured = os.environ.get("CLAY_TRELLIS2_WEIGHTS")
@@ -327,6 +342,19 @@ def _load_trellis2():
 
         class ClayMeshPath(Trellis2MeshPath):
             keep_pbr_source = False
+            quality_stages = None
+
+            def _inspect_mesh(self, stage, vertices, faces):
+                from clay.mesh_quality import inspect_mesh
+
+                self.quality_stages[stage] = inspect_mesh(vertices.cpu().numpy(), faces.cpu().numpy())
+
+            def _repair_delivery(self, mesh, voxel_size):
+                from clay.delivery_repair import repair_delivery_mesh
+
+                with _stage("repair delivery mesh before UV"):
+                    self.repairs = repair_delivery_mesh(mesh, self.game_ready_topology, voxel_size)
+                    self._inspect_mesh("repaired", *mesh.read())
 
             def _gpu_phase(self, mesh, resolution, divisor, timings):
                 from sprint3d.mesh import bake
@@ -335,14 +363,57 @@ def _load_trellis2():
                     mesh.vertices, mesh.faces, int(resolution), self.target_tris, self.texture_size,
                     mesh_module=self.mesh_module, bvh_cls=self.bvh_cls, remesh_divisor=divisor,
                     fast_simplify="fast_gpu_simplify" in self.levers, gpu_charts=True, timings=timings,
+                    inspect_mesh=self._inspect_mesh if self.quality_stages is not None else None,
+                    repair_delivery=self._repair_delivery if self.quality_stages is not None else None,
+                    preserve_open=self.game_ready_topology == "open",
                 )
 
             def _bake_and_write(self, stages, gpu_ctx, uv, attr_volume, coords, attr_layout, out_dir, stats):
-                super()._bake_and_write(stages, gpu_ctx, uv, attr_volume, coords, attr_layout, out_dir, stats)
                 if self.keep_pbr_source:
                     with _stage("write PBR bake source"):
                         _write_bake_source(out_dir / "bake-source.glb", gpu_ctx["vertices"].cpu().numpy(),
                                            gpu_ctx["faces"].cpu().numpy())
+                if self.quality_stages is None:
+                    return super()._bake_and_write(
+                        stages, gpu_ctx, uv, attr_volume, coords, attr_layout, out_dir, stats,
+                    )
+
+                from functools import partial
+
+                from clay.material_projection import MaterialProjectionError, reproject_material
+                from clay.mesh_quality import inspect_mesh, quality_report
+
+                quality_path = out_dir / "quality-v1.json"
+                with _stage("validate delivery mesh and archive material source"):
+                    self.quality_stages["pre_bake"] = inspect_mesh(
+                        uv["out_vertices"].cpu().numpy(), uv["out_faces"].cpu().numpy(),
+                        uv=uv["out_uvs"].cpu().numpy(), vertex_map=uv["out_vmaps"].cpu().numpy(),
+                    )
+                    report = quality_report(self.game_ready_topology, self.quality_stages)
+                    report["repairs"] = self.repairs
+                    report["seed"] = self.generation_seed
+                    report["texture_size"] = self.texture_size
+                    stats["output_faces"] = report["stages"]["pre_bake"]["triangles"]
+                    if stats["output_faces"] > self.target_tris:
+                        report["status"] = "rejected"
+                        report["failures"].append("triangle_budget_exceeded")
+                    _archive_material(
+                        out_dir / "material-v1.npz", gpu_ctx, attr_volume, coords, attr_layout,
+                    )
+                    quality_path.write_text(json.dumps(report), encoding="utf-8")
+                if report["status"] == "passed":
+                    coverage = {}
+                    report["projection"] = coverage
+                    try:
+                        super()._bake_and_write(
+                            stages, gpu_ctx, uv, attr_volume, coords, attr_layout, out_dir, stats,
+                            project_material=partial(reproject_material, coverage=coverage),
+                        )
+                    except MaterialProjectionError:
+                        report["status"] = "review"
+                        report["review"].append("material_projection_uncovered")
+                    quality_path.write_text(json.dumps(report), encoding="utf-8")
+                stats["game_ready_status"] = report["status"]
 
         method = ClayMeshPath(
             arm="mesh_path", disable=disable, source=TRELLIS2_SOURCE,
@@ -417,18 +488,32 @@ def _trellis2_image(request, output):
         image.write_bytes(base64.b64decode(request["image"]))
         references = []
     method.target_tris = request["target"]
-    method.texture_size = request.get("texture_size") or int(
+    method.generation_seed = request["seed"]
+    method.game_ready_topology = request.get("game_ready")
+    default_texture_size = 2048 if method.game_ready_topology else int(
         os.environ.get("CLAY_TRELLIS2_TEXSIZE", "1024")
     )
+    method.texture_size = request.get("texture_size") or default_texture_size
     method.keep_pbr_source = request.get("pbr_bake", False)
+    method.quality_stages = {} if method.game_ready_topology else None
 
     torch.cuda.synchronize()
     torch.cuda.reset_peak_memory_stats()
     stages = Stages()
     started = time.perf_counter()
     conditioning = condition_reference_views(method.pipe, references) if references else nullcontext()
-    with _stage("generate mesh and bake PBR maps"), torch.no_grad(), conditioning:
-        stats = method.run(str(image), output.parent, request["seed"], stages)
+    preserve_open = nullcontext()
+    if method.game_ready_topology == "open":
+        from trellis2.representations.mesh.base import Mesh
+
+        # An explicitly open asset must bypass the decoder's hole filler too.
+        preserve_open = patch.object(Mesh, "fill_holes", lambda *args, **kwargs: None)
+    stage = _stage("generate mesh and bake PBR maps")
+    try:
+        with stage, torch.no_grad(), conditioning, preserve_open:
+            stats = method.run(str(image), output.parent, request["seed"], stages)
+    finally:
+        method.quality_stages = None
     torch.cuda.synchronize()
     metrics = {
         **_preload_metrics,
@@ -443,8 +528,10 @@ def _trellis2_image(request, output):
         metrics.update(initialization)
     if views:
         metrics["reference_views"] = len(views)
-    require_pbr(output.read_bytes())
-    return {"triangles": stats["output_faces"], "metrics": metrics}
+    status = stats.get("game_ready_status")
+    if status is None or status == "passed":
+        require_pbr(output.read_bytes())
+    return {"triangles": stats["output_faces"], "metrics": metrics, "game_ready_status": status}
 
 
 def _legacy(request, output):

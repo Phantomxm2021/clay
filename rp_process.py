@@ -6,7 +6,7 @@ import os
 import select
 import subprocess
 import tempfile
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -115,10 +115,12 @@ def preload_trellis2():
 
 
 def generate(backend, mode, *, image, prompt, target, seed, pbr_bake=False, views=None,
-             texture_size=None):
+             texture_size=None, game_ready=None, archive_dir=None):
     # The GLB stays on disk until the parent reads it. The pipe carries only
     # request parameters and completion metadata, separate from model logs.
-    with tempfile.TemporaryDirectory(prefix="clay-inference-") as directory:
+    workspace = (nullcontext(archive_dir) if archive_dir
+                 else tempfile.TemporaryDirectory(prefix="clay-inference-"))
+    with workspace as directory:
         output = Path(directory) / "model.glb"
         request = dict(mode=mode, image=image, prompt=prompt, target=target, seed=seed, output=str(output),
                        pbr_bake=pbr_bake)
@@ -126,11 +128,31 @@ def generate(backend, mode, *, image, prompt, target, seed, pbr_bake=False, view
             request["views"] = views
         if texture_size is not None:
             request["texture_size"] = texture_size
+        if game_ready is not None:
+            request["game_ready"] = game_ready
         timeout = int(os.environ.get("CLAY_INFERENCE_TIMEOUT_S", "720"))
-        response = _exchange(backend, request, timeout)
+        try:
+            response = _exchange(backend, request, timeout)
+        except (RuntimeError, TimeoutError):
+            report_path = output.with_name("quality-v1.json")
+            if not game_ready or not report_path.is_file():
+                raise
+            # The child had finished capturing both sources before the export
+            # failed. Preserve them so the GPU inference need not be repeated.
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            report["status"] = "rejected"
+            report["failures"].append("material_export_failed")
+            report_path.write_text(json.dumps(report), encoding="utf-8")
+            response = {"game_ready_status": "rejected",
+                        "triangles": report["stages"]["pre_bake"]["triangles"]}
         try:
             source = output.with_name("bake-source.glb").read_bytes() if pbr_bake else None
-            return output.read_bytes(), response["triangles"], response.get("metrics", {}), source
+            status = response.get("game_ready_status")
+            if game_ready and status not in ("passed", "review", "rejected"):
+                raise ValueError("Game Ready inference has no quality result")
+            accepted = status in (None, "passed")
+            return (output.read_bytes() if accepted else None,
+                    response["triangles"], response.get("metrics", {}), source)
         except OSError:
             stop_backend()
             raise

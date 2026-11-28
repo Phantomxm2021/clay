@@ -253,3 +253,32 @@ samplers alternate the reference conditions on one latent trajectory. Set
 - TRELLIS.2 responses include model-load time, image-to-GLB time, peak
   allocated and reserved CUDA memory, and R2 upload time for URL output.
   RunPod reports queue delay separately.
+
+#### Game Ready source capture
+
+Send `game_ready: "auto"`, `"closed"`, or `"open"` with `pbr_bake: true`
+on a TRELLIS.2 image request. Use `closed` for an expected closed surface and
+`open` for an asset with intentional boundaries. `auto` sends open boundaries
+for review.
+
+The worker records geometry checks on the source, rebuilt, decimated, and
+repaired meshes. It removes duplicate and degenerate faces, unifies winding,
+and tries bounded hole repairs for closed assets before laying out UVs.
+Game Ready defaults to a 2048-pixel atlas. Reprojection uses nearby,
+similarly oriented source triangles and verifies sparse material support.
+Remaining unsupported texels require review. The
+`game_ready` result identifies the private R2 objects under
+`clay/bake-inputs/<asset_id>/`:
+
+- `high.glb` holds the high-resolution projection surface.
+- `material-v1.npz` holds the original sparse voxel coordinates, PBR values,
+  voxel size, grid bounds, and channel slices. Load it with
+  `clay.material_source.MaterialSource.load()`.
+- `quality-v1.json` records the stage metrics, findings, and disposition.
+
+The material grid uses TRELLIS.2's native XYZ axes. For a position `(x, y, z)`
+read from `high.glb`, use `(x, -z, y)` in the voxel frame, then subtract the
+lower grid bound and divide by voxel size. Jobs that reach the quality gate
+retain these sources when flagged for review, and only a passed job returns
+the CPU bake handoff. The gate checks topology and UV data. Engine-level
+visual checks and performance budgets are a separate acceptance step.
