@@ -109,7 +109,9 @@ def test_invalid_uv_is_measured_in_the_quality_report():
     assert result["failures"] == ["uv_nonfinite_vertices"]
 
 
-@pytest.mark.parametrize("status", ["passed", "review", "rejected", "export_error"])
+@pytest.mark.parametrize("status", [
+    "passed", "review", "rejected", "export_error", "passed_with_budget",
+])
 def test_runpod_archives_sources_and_gates_the_bake_handoff(monkeypatch, status):
     pytest.importorskip("botocore")
     for name, value in {
@@ -130,18 +132,22 @@ def test_runpod_archives_sources_and_gates_the_bake_handoff(monkeypatch, status)
 
     def exchange(backend, request, timeout):
         assert request["game_ready"] == "closed"
+        if status == "passed_with_budget":
+            assert request["bake_source_tris"] == 200_000
         output = Path(request["output"])
         output.with_name("bake-source.glb").write_bytes(b"glTF high")
         output.with_name("material-v1.npz").write_bytes(b"material archive")
         report = report_for(mesh_for("hard_surface"), "closed")
-        worker_status = "passed" if status == "export_error" else status
+        worker_status = "passed" if status in ("export_error", "passed_with_budget") else status
         report["status"] = worker_status
         output.with_name("quality-v1.json").write_text(json.dumps(report))
         if status == "export_error":
             raise RuntimeError("simulated GPU export error")
-        if status == "passed":
+        if status == "passed_with_budget":
+            output.with_name("projection-source.glb").write_bytes(b"glTF original")
+        if worker_status == "passed":
             output.write_bytes(b"glTF low")
-        return {"game_ready_status": status, "triangles": 12}
+        return {"game_ready_status": worker_status, "triangles": 12}
 
     monkeypatch.setattr(rp_handler, "_storage_client", lambda _: R2())
     monkeypatch.setattr(rp_process, "_exchange", exchange)
@@ -150,18 +156,21 @@ def test_runpod_archives_sources_and_gates_the_bake_handoff(monkeypatch, status)
     job = rp_handler.handler({"id": "fixture", "input": {
         "image_b64": base64.b64encode(photo.getvalue()).decode(),
         "pbr_bake": True, "game_ready": "closed",
+        **({"bake_source_tris": 200_000} if status == "passed_with_budget" else {}),
     }})
     archive = job["game_ready"]
-    expected = "rejected" if status == "export_error" else status
+    expected = {"export_error": "rejected", "passed_with_budget": "passed"}.get(status, status)
     assert archive["status"] == expected
     if status == "export_error":
         assert archive["failures"] == ["material_export_failed"]
-    assert objects[archive["source_keys"]["high_mesh"]] == b"glTF high"
+    expected_mesh = b"glTF original" if status == "passed_with_budget" else b"glTF high"
+    assert objects[archive["source_keys"]["high_mesh"]] == expected_mesh
     assert objects[archive["source_keys"]["material_field"]] == b"material archive"
     assert json.loads(objects[archive["source_keys"]["quality_report"]])["status"] == expected
-    if status == "passed":
+    if expected == "passed":
         assert "pbr_bake" in job and "error" not in job
-        assert len(objects) == 4
+        assert len(objects) == (5 if status == "passed_with_budget" else 4)
+        assert objects[job["pbr_bake"]["high_url"].split(":", 1)[1]] == b"glTF high"
     else:
         assert "error" in job and "pbr_bake" not in job and "object_key" not in job
         assert len(objects) == 3

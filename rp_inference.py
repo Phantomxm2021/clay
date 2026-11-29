@@ -220,6 +220,36 @@ def _write_bake_source(path, vertices, faces):
         file.write(memoryview(faces).cast("B"))
 
 
+def _prepare_bake_source(path, vertices, faces, target, *, make_mesh, simplify, preserve=False):
+    """Export the CPU bake mesh without editing the GPU material projection surface."""
+    original_faces = len(faces)
+    simplify_s = 0
+    if target is not None and original_faces > target:
+        started = time.perf_counter()
+        mesh = make_mesh()
+        mesh.init(vertices.clone(), faces.clone())
+        simplify(mesh, target)
+        mesh.remove_degenerate_faces()
+        mesh.remove_unreferenced_vertices()
+        verts, tris = mesh.read()
+        if not 0 < len(tris) <= target:
+            raise RuntimeError("Bake source simplification did not reach the requested triangle budget")
+        verts, tris = verts.cpu().numpy(), tris.cpu().numpy()
+        simplify_s = round(time.perf_counter() - started, 3)
+        proxy = path.with_name("bake-proxy.glb")
+        _write_bake_source(proxy, verts, tris)
+        if preserve:
+            os.link(path, path.with_name("projection-source.glb"))
+        proxy.replace(path)
+        baked_faces = len(tris)
+    else:
+        if not preserve:
+            _write_bake_source(path, vertices.cpu().numpy(), faces.cpu().numpy())
+        baked_faces = original_faces
+    return {"target_tris": target, "source_tris": original_faces, "triangles": baked_faces,
+            "size_bytes": path.stat().st_size, "simplify_s": simplify_s}
+
+
 def _archive_material(path, gpu_ctx, attr_volume, coords, attr_layout):
     import torch
 
@@ -369,22 +399,32 @@ def _load_trellis2():
                 )
 
             def _bake_and_write(self, stages, gpu_ctx, uv, attr_volume, coords, attr_layout, out_dir, stats):
-                if self.keep_pbr_source:
-                    with _stage("write PBR bake source"):
-                        _write_bake_source(out_dir / "bake-source.glb", gpu_ctx["vertices"].cpu().numpy(),
-                                           gpu_ctx["faces"].cpu().numpy())
+                from functools import partial
+
+                from sprint3d.mesh.simplify import simplify
+
+                source_path = out_dir / "bake-source.glb"
+                prepare_bake_source = partial(
+                    _prepare_bake_source, source_path, gpu_ctx["vertices"], gpu_ctx["faces"],
+                    self.bake_source_tris, make_mesh=self.mesh_module.CuMesh,
+                    simplify=partial(simplify, fast="fast_gpu_simplify" in self.levers),
+                )
                 if self.quality_stages is None:
-                    return super()._bake_and_write(
+                    super()._bake_and_write(
                         stages, gpu_ctx, uv, attr_volume, coords, attr_layout, out_dir, stats,
                     )
-
-                from functools import partial
+                    if self.keep_pbr_source:
+                        with _stage("write PBR bake source"):
+                            stats["bake_source"] = prepare_bake_source()
+                    return
 
                 from clay.material_projection import MaterialProjectionError, reproject_material
                 from clay.mesh_quality import inspect_mesh, quality_report
 
                 quality_path = out_dir / "quality-v1.json"
                 with _stage("validate delivery mesh and archive material source"):
+                    _write_bake_source(source_path, gpu_ctx["vertices"].cpu().numpy(),
+                                       gpu_ctx["faces"].cpu().numpy())
                     self.quality_stages["pre_bake"] = inspect_mesh(
                         uv["out_vertices"].cpu().numpy(), uv["out_faces"].cpu().numpy(),
                         uv=uv["out_uvs"].cpu().numpy(), vertex_map=uv["out_vmaps"].cpu().numpy(),
@@ -412,6 +452,10 @@ def _load_trellis2():
                     except MaterialProjectionError:
                         report["status"] = "review"
                         report["review"].append("material_projection_uncovered")
+                    if report["status"] == "passed":
+                        with _stage("write PBR bake source"):
+                            stats["bake_source"] = prepare_bake_source(preserve=True)
+                        report["bake_source"] = stats["bake_source"]
                     quality_path.write_text(json.dumps(report), encoding="utf-8")
                 stats["game_ready_status"] = report["status"]
 
@@ -495,6 +539,7 @@ def _trellis2_image(request, output):
     )
     method.texture_size = request.get("texture_size") or default_texture_size
     method.keep_pbr_source = request.get("pbr_bake", False)
+    method.bake_source_tris = request.get("bake_source_tris")
     method.quality_stages = {} if method.game_ready_topology else None
 
     torch.cuda.synchronize()
@@ -528,6 +573,8 @@ def _trellis2_image(request, output):
         metrics.update(initialization)
     if views:
         metrics["reference_views"] = len(views)
+    if "bake_source" in stats:
+        metrics["bake_source"] = stats["bake_source"]
     status = stats.get("game_ready_status")
     if status is None or status == "passed":
         require_pbr(output.read_bytes())

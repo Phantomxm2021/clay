@@ -120,11 +120,17 @@ def _upload_glb(mesh, bucket, endpoint_url, job_id, source=None, archive_dir=Non
     if archive_dir is not None:
         material_key = f"{staging}/material-v1.npz"
         report_key = f"{staging}/quality-v1.json"
+        projection_mesh = Path(archive_dir) / "projection-source.glb"
+        archive_high_key = high_key
+        if projection_mesh.is_file():
+            archive_high_key = f"{staging}/projection-source.glb"
+            with projection_mesh.open("rb") as file:
+                put(archive_high_key, file)
         with (Path(archive_dir) / "material-v1.npz").open("rb") as file:
             put(material_key, file, "application/octet-stream")
         put(report_key, report, "application/json")
         result["game_ready"] = {**quality, "source_keys": {
-            "high_mesh": high_key, "material_field": material_key, "quality_report": report_key,
+            "high_mesh": archive_high_key, "material_field": material_key, "quality_report": report_key,
         }}
         if mesh is None:
             result["error"] = "Game Ready geometry or UV checks require review before baking."
@@ -145,6 +151,7 @@ def handler(job):
     seed = inputs.get("seed", 42)
     output_format = inputs.get("output_format", "auto")
     pbr_bake = inputs.get("pbr_bake", False)
+    bake_source_tris = inputs.get("bake_source_tris")
     game_ready = inputs.get("game_ready")
     texture_size = inputs.get("texture_size")
     bucket = os.environ.get("CLAY_OUTPUT_BUCKET")
@@ -169,6 +176,10 @@ def handler(job):
             raise ValueError("pbr_bake must be a boolean")
         if pbr_bake and (prompt is not None or not upload or not sprint3d):
             raise ValueError("PBR baking needs TRELLIS.2 image generation with R2 storage")
+        if "bake_source_tris" in inputs and (
+                not pbr_bake or type(bake_source_tris) is not int
+                or not 1_000 <= bake_source_tris <= 16_777_216):
+            raise ValueError("bake_source_tris needs PBR baking and an integer from 1000 to 16777216")
         if game_ready is not None and (not pbr_bake or game_ready not in ("auto", "closed", "open")):
             raise ValueError("Game Ready needs PBR baking and topology auto, closed, or open")
         if texture_size is not None and (
@@ -205,6 +216,8 @@ def handler(job):
 
             backend = "trellis2" if mode == "image" else "legacy"
             options = {"texture_size": texture_size} if texture_size is not None else {}
+            if bake_source_tris is not None:
+                options["bake_source_tris"] = bake_source_tris
             mesh, triangles, metrics, source = generate(
                 backend, mode, image=image, prompt=prompt, target=target, seed=seed,
                 pbr_bake=pbr_bake, views=views, **options, **archive_options,

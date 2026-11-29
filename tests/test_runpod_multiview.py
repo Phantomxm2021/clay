@@ -140,6 +140,35 @@ def test_texture_size_is_forwarded_only_for_trellis2_image_jobs(monkeypatch, pho
     assert received == [2048]
 
 
+def test_bake_source_budget_is_forwarded_per_job(monkeypatch, photo):
+    pytest.importorskip("botocore")
+    for name, value in {
+        "CLAY_IMAGE_BACKEND": "sprint3d", "CLAY_OUTPUT_BUCKET": "test-bucket",
+        "CLAY_OUTPUT_ENDPOINT_URL": "https://r2.example.com", "AWS_ACCESS_KEY_ID": "test",
+        "AWS_SECRET_ACCESS_KEY": "test",
+    }.items():
+        monkeypatch.setenv(name, value)
+    received = []
+
+    def generate(backend, mode, **kwargs):
+        received.append(kwargs.get("bake_source_tris"))
+        return b"glTF model", 20000, {}, b"glTF high"
+
+    monkeypatch.setattr(rp_process, "generate", generate)
+    monkeypatch.setattr(rp_handler, "_upload_glb", lambda *args, **kwargs: {})
+    input_data = {"image_b64": photo, "pbr_bake": True, "target_tris": 20000}
+    for target in (200_000, 500_000):
+        result = rp_handler.handler({"input": {**input_data, "bake_source_tris": target}})
+        assert result["triangles"]
+    assert rp_handler.handler({"input": input_data})["triangles"]
+    for invalid in (None, False, 999, 16_777_217, "200000"):
+        assert "error" in rp_handler.handler({"input": {**input_data, "bake_source_tris": invalid}})
+    assert "error" in rp_handler.handler({"input": {
+        **input_data, "pbr_bake": False, "bake_source_tris": 200_000,
+    }})
+    assert received == [200_000, 500_000, None]
+
+
 def test_single_image_and_text_keep_their_existing_dispatch(monkeypatch, photo):
     monkeypatch.setenv("CLAY_IMAGE_BACKEND", "sprint3d")
     monkeypatch.delenv("CLAY_OUTPUT_BUCKET", raising=False)

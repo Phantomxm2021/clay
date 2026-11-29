@@ -115,7 +115,7 @@ def preload_trellis2():
 
 
 def generate(backend, mode, *, image, prompt, target, seed, pbr_bake=False, views=None,
-             texture_size=None, game_ready=None, archive_dir=None):
+             texture_size=None, game_ready=None, archive_dir=None, bake_source_tris=None):
     # The GLB stays on disk until the parent reads it. The pipe carries only
     # request parameters and completion metadata, separate from model logs.
     workspace = (nullcontext(archive_dir) if archive_dir
@@ -130,6 +130,8 @@ def generate(backend, mode, *, image, prompt, target, seed, pbr_bake=False, view
             request["texture_size"] = texture_size
         if game_ready is not None:
             request["game_ready"] = game_ready
+        if bake_source_tris is not None:
+            request["bake_source_tris"] = bake_source_tris
         timeout = int(os.environ.get("CLAY_INFERENCE_TIMEOUT_S", "720"))
         try:
             response = _exchange(backend, request, timeout)

@@ -254,6 +254,22 @@ samplers alternate the reference conditions on one latent trajectory. Set
   allocated and reserved CUDA memory, and R2 upload time for URL output.
   RunPod reports queue delay separately.
 
+#### Per-request bake source budget
+
+TRELLIS.2 image jobs with `pbr_bake: true` accept an optional integer
+`bake_source_tris` from 1,000 to 16,777,216. Omit it to bake from the full source.
+With a budget, the worker simplifies a separate bake mesh after material
+projection, up to the requested triangle count. `target_tris` continues to
+control the delivery mesh. For example:
+
+```json
+{"input":{"image_b64":"<base64>","seed":42,"target_tris":20000,"pbr_bake":true,"bake_source_tris":200000}}
+```
+
+`output.metrics.bake_source` records `target_tris`, `source_tris`, `triangles`,
+`size_bytes`, and `simplify_s`. If the original already fits the budget, it is
+used as-is. The CPU worker reads `high.glb` and follows the same bake handoff.
+
 #### Game Ready source capture
 
 Send `game_ready: "auto"`, `"closed"`, or `"open"` with `pbr_bake: true`
@@ -270,14 +286,15 @@ Remaining unsupported texels require review. The
 `game_ready` result identifies the private R2 objects under
 `clay/bake-inputs/<asset_id>/`:
 
-- `high.glb` holds the high-resolution projection surface.
+- The original projection surface is stored as `high.glb`, or as
+  `projection-source.glb` when `high.glb` is the smaller CPU bake mesh.
 - `material-v1.npz` holds the original sparse voxel coordinates, PBR values,
   voxel size, grid bounds, and channel slices. Load it with
   `clay.material_source.MaterialSource.load()`.
 - `quality-v1.json` records the stage metrics, findings, and disposition.
 
 The material grid uses TRELLIS.2's native XYZ axes. For a position `(x, y, z)`
-read from `high.glb`, use `(x, -z, y)` in the voxel frame, then subtract the
+read from the projection surface, use `(x, -z, y)` in the voxel frame, then subtract the
 lower grid bound and divide by voxel size. Jobs that reach the quality gate
 retain these sources when flagged for review, and only a passed job returns
 the CPU bake handoff. The gate checks topology and UV data. Engine-level
