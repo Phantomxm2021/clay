@@ -152,6 +152,7 @@ def handler(job):
     output_format = inputs.get("output_format", "auto")
     pbr_bake = inputs.get("pbr_bake", False)
     bake_source_tris = inputs.get("bake_source_tris")
+    keep_models_on_gpu = inputs.get("keep_models_on_gpu")
     game_ready = inputs.get("game_ready")
     texture_size = inputs.get("texture_size")
     bucket = os.environ.get("CLAY_OUTPUT_BUCKET")
@@ -180,6 +181,10 @@ def handler(job):
                 not pbr_bake or type(bake_source_tris) is not int
                 or not 1_000 <= bake_source_tris <= 16_777_216):
             raise ValueError("bake_source_tris needs PBR baking and an integer from 1000 to 16777216")
+        if "keep_models_on_gpu" in inputs and (
+            type(keep_models_on_gpu) is not bool or prompt is not None or not sprint3d
+        ):
+            raise ValueError("keep_models_on_gpu is a boolean for TRELLIS.2 image generation")
         if game_ready is not None and (not pbr_bake or game_ready not in ("auto", "closed", "open")):
             raise ValueError("Game Ready needs PBR baking and topology auto, closed, or open")
         if texture_size is not None and (
@@ -218,6 +223,8 @@ def handler(job):
             options = {"texture_size": texture_size} if texture_size is not None else {}
             if bake_source_tris is not None:
                 options["bake_source_tris"] = bake_source_tris
+            if keep_models_on_gpu is not None:
+                options["keep_models_on_gpu"] = keep_models_on_gpu
             mesh, triangles, metrics, source = generate(
                 backend, mode, image=image, prompt=prompt, target=target, seed=seed,
                 pbr_bake=pbr_bake, views=views, **options, **archive_options,

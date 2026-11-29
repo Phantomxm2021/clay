@@ -9,6 +9,44 @@ import rp_inference
 import rp_process
 
 
+@pytest.mark.parametrize("gib,oom,expected,fallback", [
+    (24, False, False, "insufficient_device_memory"),
+    (48, True, False, "weight_transfer_oom"),
+    (48, False, True, None),
+])
+def test_model_residency_switches_at_job_boundaries(gib, oom, expected, fallback):
+    class OOM(RuntimeError):
+        pass
+
+    cuda = SimpleNamespace(
+        OutOfMemoryError=OOM, current_device=lambda: 0,
+        get_device_properties=lambda _: SimpleNamespace(total_memory=gib * 2**30),
+        synchronize=lambda: None, empty_cache=lambda: None,
+    )
+    moves = []
+    pipe = SimpleNamespace(low_vram=True, cpu=lambda: moves.append("cpu"))
+
+    def move_to_gpu():
+        if pipe.low_vram:
+            return
+        moves.append("gpu")
+        if oom:
+            raise OOM()
+
+    pipe.cuda = move_to_gpu
+    setup = rp_inference._set_model_residency(pipe, True, cuda)
+    assert setup["enabled"] is expected
+    assert setup["fallback"] == fallback
+    if expected:
+        assert rp_inference._set_model_residency(pipe, True, cuda)["enabled"]
+        assert moves == ["gpu"]
+        assert not rp_inference._set_model_residency(pipe, False, cuda)["enabled"]
+        assert moves == ["gpu", "cpu"]
+    else:
+        assert moves == (["gpu", "cpu"] if oom else [])
+    assert pipe.low_vram
+
+
 def test_inference_process_reports_same_preloaded_model_on_later_requests(monkeypatch):
     calls = []
     monkeypatch.setattr(rp_inference, "_preload_metrics", {})

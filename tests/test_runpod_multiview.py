@@ -169,6 +169,25 @@ def test_bake_source_budget_is_forwarded_per_job(monkeypatch, photo):
     assert received == [200_000, 500_000, None]
 
 
+def test_model_residency_is_optional_and_only_for_trellis2_images(monkeypatch, photo):
+    monkeypatch.setenv("CLAY_IMAGE_BACKEND", "sprint3d")
+    received = []
+
+    def generate(backend, mode, **kwargs):
+        received.append(kwargs.get("keep_models_on_gpu"))
+        return b"glTF model", 20000, {}, None
+
+    monkeypatch.setattr(rp_process, "generate", generate)
+    request = {"image_b64": photo, "output_format": "base64"}
+    assert rp_handler.handler({"input": request})["triangles"]
+    for value in (True, False):
+        assert rp_handler.handler({"input": {**request, "keep_models_on_gpu": value}})["triangles"]
+    for invalid in (None, 1, "true"):
+        assert "error" in rp_handler.handler({"input": {**request, "keep_models_on_gpu": invalid}})
+    assert "error" in rp_handler.handler({"input": {"prompt": "box", "keep_models_on_gpu": False}})
+    assert received == [None, True, False]
+
+
 def test_single_image_and_text_keep_their_existing_dispatch(monkeypatch, photo):
     monkeypatch.setenv("CLAY_IMAGE_BACKEND", "sprint3d")
     monkeypatch.delenv("CLAY_OUTPUT_BUCKET", raising=False)

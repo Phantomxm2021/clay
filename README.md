@@ -254,6 +254,21 @@ samplers alternate the reference conditions on one latent trajectory. Set
   allocated and reserved CUDA memory, and R2 upload time for URL output.
   RunPod reports queue delay separately.
 
+#### Model residency benchmark
+
+For TRELLIS.2 image jobs, set `keep_models_on_gpu` to `true` to leave the model
+weights on a GPU with at least 44 GiB of device memory. Set `false` to use the
+low-VRAM path. Requests without this option use the worker default, which can
+be enabled with `CLAY_TRELLIS2_KEEP_MODELS_ON_GPU=1`. If the device is below the
+memory threshold or the weight transfer runs out of memory, the request uses
+the low-VRAM path. The worker can still scale to zero normally.
+
+Compare `output.metrics.model_residency`, `model_cache_hit`,
+`model_process_boot_id`, `inference_stages_s`, peak memory, and RunPod execution
+time. The first residency request includes a weight transfer. Subsequent
+requests in the same mode reuse that placement until the process stops or the
+mode changes.
+
 #### Per-request bake source budget
 
 TRELLIS.2 image jobs with `pbr_bake: true` accept an optional integer

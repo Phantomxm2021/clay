@@ -34,6 +34,8 @@ SNAPSHOT_FILES = {
     BIREFNET_REPO: ("config.json", "model.safetensors", "BiRefNet_config.py", "birefnet.py"),
 }
 _preload_metrics = {}
+_model_process_boot_id = uuid4().hex
+MIN_RESIDENT_VRAM = 44 * 2**30
 
 
 @contextmanager
@@ -508,8 +510,34 @@ def _preload_trellis2():
         started = time.perf_counter()
         _load_trellis2()
         _preload_metrics.update(model_preload_s=round(time.perf_counter() - started, 3),
-                                model_process_boot_id=uuid4().hex)
+                                model_process_boot_id=_model_process_boot_id)
     return _preload_metrics
+
+
+def _set_model_residency(pipe, requested, cuda):
+    """Switch storage between jobs, using the upstream pipeline's device transfers."""
+    started = time.perf_counter()
+    fallback = None
+    if requested and cuda.get_device_properties(cuda.current_device()).total_memory < MIN_RESIDENT_VRAM:
+        fallback = "insufficient_device_memory"
+
+    if requested and fallback is None and pipe.low_vram:
+        pipe.low_vram = False  # Pipeline.to moves its modules only in this mode.
+        try:
+            pipe.cuda()
+            cuda.synchronize()
+        except cuda.OutOfMemoryError:
+            fallback = "weight_transfer_oom"
+
+    if (not requested or fallback is not None) and not pipe.low_vram:
+        pipe.cpu()
+        pipe.low_vram = True
+        pipe.cuda()  # Set the execution device for the existing offload path.
+        cuda.empty_cache()
+        cuda.synchronize()
+
+    return {"requested": requested, "enabled": not pipe.low_vram, "fallback": fallback,
+            "setup_s": round(time.perf_counter() - started, 3)}
 
 
 def _trellis2_image(request, output):
@@ -521,6 +549,9 @@ def _trellis2_image(request, output):
     import torch
     from baseline_io import Stages
     from clay.gpu_backend.multiview import condition_reference_views
+
+    enable_residency = request.get("keep_models_on_gpu", os.environ.get("CLAY_TRELLIS2_KEEP_MODELS_ON_GPU") == "1")
+    residency = _set_model_residency(method.pipe, enable_residency, torch.cuda)
 
     image = output.with_name("input-image")
     views = request.get("views")
@@ -562,8 +593,10 @@ def _trellis2_image(request, output):
     torch.cuda.synchronize()
     metrics = {
         **_preload_metrics,
+        "model_process_boot_id": _model_process_boot_id,
         "model_load_s": round(load_s, 3),
         "model_cache_hit": model_cache_hit,
+        "model_residency": residency,
         "image_to_glb_s": round(time.perf_counter() - started, 3),
         "peak_allocated_mib": round(torch.cuda.max_memory_allocated() / 2**20, 1),
         "peak_reserved_mib": round(torch.cuda.max_memory_reserved() / 2**20, 1),
