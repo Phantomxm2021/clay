@@ -1,0 +1,8 @@
+FROM ghcr.io/phantomxm2021/clay-trellis-serverless@sha256:55c89d62515f446fc4e405586160584271114bce45d654c9d8857d0c19a1b806
+
+COPY --link src /app/src
+COPY --link rp_handler.py rp_process.py rp_inference.py suanli_server.py /app/
+
+EXPOSE 8000
+CMD ["python", "-m", "uvicorn", "suanli_server:app", \
+     "--host", "0.0.0.0", "--port", "8000", "--workers", "1", "--timeout-graceful-shutdown", "5"]
