@@ -11,7 +11,7 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-22.04
-    timeout-minutes: 55
+    timeout-minutes: 85
     steps:
       - uses: actions/checkout@v4
         with:
@@ -27,6 +27,12 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - uses: docker/setup-buildx-action@v3
+        with:
+          buildkitd-config-inline: |
+            [worker.oci]
+              max-parallelism = 1
+      - name: Limit native compiler workers on the free runner
+        run: sed -E -i 's/MAX_JOBS=[0-9]+/MAX_JOBS=2/g' Dockerfile.trellis2-combined
       - name: Build and publish pinned worker
         uses: docker/build-push-action@v6
         with:
