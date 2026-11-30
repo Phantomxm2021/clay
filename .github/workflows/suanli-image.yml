@@ -1,0 +1,44 @@
+name: Publish Clay HTTP image to GHCR
+
+on:
+  push:
+    branches: [codex/suanli-clay-api]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: suanli-clay-image
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/codex/suanli-clay-api'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      IMAGE: ghcr.io/phantomxm2021/clay-trellis-serverless
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Authenticate to GHCR
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io \
+            --username "$GITHUB_ACTOR" --password-stdin
+      - name: Build and push the HTTP image
+        run: |
+          docker buildx create --use --driver docker-container --name clay-http
+          docker buildx build --platform linux/amd64 -f Dockerfile.suanli \
+            --provenance=false --sbom=false --push \
+            --tag "$IMAGE:suanli-${GITHUB_SHA}" .
+      - name: Verify the published manifest
+        run: |
+          tag="suanli-${GITHUB_SHA}"
+          docker logout ghcr.io
+          docker buildx imagetools inspect "$IMAGE:$tag"
+          printf 'Deployable image: `%s:%s`\n' "$IMAGE" "$tag" >> "$GITHUB_STEP_SUMMARY"
